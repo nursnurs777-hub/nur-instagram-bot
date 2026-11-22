@@ -20,6 +20,20 @@ from .sheets import CatalogProvider
 
 log = logging.getLogger(__name__)
 
+def _fallback_already_sent(history: list[dict]) -> bool:
+    """После последнего нормального ответа магазина клиенту уже ушло «Извините…»."""
+    from .db import FALLBACK_PREFIX
+    for m in reversed(history or []):
+        if m.get("role") == "user":
+            continue
+        content = m.get("content") or ""
+        if m.get("role") == "assistant" and content.startswith(FALLBACK_PREFIX):
+            return True
+        if m.get("role") in ("assistant", "manager") and content.strip() and not content.startswith("[вложение"):
+            return False
+    return False
+
+
 def fallback_text(b) -> str:
     """b — Branch (или Settings, для совместимости)."""
     base = "Извините, сейчас не получается ответить автоматически."
@@ -488,6 +502,11 @@ class Processor:
                 log.exception("Ошибка генерации ответа для %s", user_id)
                 text, new_state = ("" if followup else fallback_text(rt.branch)), conv["state"]
                 media = []
+                if text and _fallback_already_sent(history):
+                    # «Извините…» клиент уже получил — второй раз не шлём; сообщения оставляем
+                    # необработанными, чтобы бот ответил по сути, когда ИИ снова заработает
+                    log.info("«Извините» для %s уже отправлено — повторно не шлём", user_id)
+                    return
 
             if not text:
                 await self._db(self.store.mark_processed, [m["id"] for m in pending])

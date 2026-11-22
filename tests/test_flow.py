@@ -605,3 +605,17 @@ def test_scan_new_conversations_answers_unknown_client(tmp_path):
         assert n == 1 and len(ig.sent) == 1 and ig.sent[0][0] == "NEW1"
         assert await proc.scan_new_conversations(utcnow()) == 0  # повтор не дублирует
     asyncio.run(go())
+
+
+def test_fallback_sent_only_once():
+    from app.processor import _fallback_already_sent
+    fb = "Извините, сейчас не получается ответить автоматически. Напишите менеджеру"
+    assert not _fallback_already_sent([{"role": "assistant", "content": "Здравствуйте!"},
+                                       {"role": "user", "content": "цена?"}])
+    assert _fallback_already_sent([{"role": "assistant", "content": "Здравствуйте!"},
+                                   {"role": "user", "content": "цена?"},
+                                   {"role": "assistant", "content": fb},
+                                   {"role": "user", "content": "алло"}])
+    assert not _fallback_already_sent([{"role": "assistant", "content": fb},
+                                       {"role": "assistant", "content": "iPhone 17 — 460 000 ₸"},
+                                       {"role": "user", "content": "а рассрочка?"}])
