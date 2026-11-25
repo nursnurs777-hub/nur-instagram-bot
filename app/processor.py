@@ -20,6 +20,19 @@ from .sheets import CatalogProvider
 
 log = logging.getLogger(__name__)
 
+# Instagram: получателя нет или он недоступен — повтор не поможет
+_GONE_MARKERS = ('"error_subcode":1545137', '"error_subcode":1545041', '"error_subcode":2534014',
+                 "requested resource does not exist", "isn't available", "is not available")
+
+
+GONE_NOTE = "[служебно: Instagram не доставил ответ — клиент недоступен (удалил аккаунт, заблокировал или удалил чат)]"
+
+
+def _recipient_gone(e: Exception) -> bool:
+    t = str(e)
+    return "Instagram API 400" in t and any(m in t for m in _GONE_MARKERS)
+
+
 def _fallback_already_sent(history: list[dict]) -> bool:
     """После последнего нормального ответа магазина клиенту уже ушло «Извините…»."""
     from .db import FALLBACK_PREFIX
@@ -526,7 +539,18 @@ class Processor:
 
             try:
                 mids = await rt.ig.send_text(igsid, text)
-            except Exception:
+            except Exception as e:
+                if _recipient_gone(e):
+                    # аккаунт удалён/деактивирован, клиент заблокировал магазин или удалил переписку —
+                    # повторять бессмысленно: закрываем сообщения, напоминаний не будет
+                    log.warning("Клиент %s недоступен в Instagram (удалил аккаунт, заблокировал магазин "
+                                "или удалил переписку) — бот больше не пытается ему писать", user_id)
+                    now = utcnow()
+                    await self._db(self.store.mark_processed, [m["id"] for m in pending])
+                    # служебная отметка в переписке: проверка пропусков больше не считает диалог неотвеченным
+                    await self._db(self.store.add_message, user_id, "manager", GONE_NOTE, None, True, now)
+                    await self._db(self.store.update_conv, user_id, last_bot_at=now, followup_sent=True)
+                    return
                 log.exception("Не удалось отправить сообщение %s", user_id)
                 return
             now = utcnow()

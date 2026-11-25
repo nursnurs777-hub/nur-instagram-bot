@@ -619,3 +619,23 @@ def test_fallback_sent_only_once():
     assert not _fallback_already_sent([{"role": "assistant", "content": fb},
                                        {"role": "assistant", "content": "iPhone 17 — 460 000 ₸"},
                                        {"role": "user", "content": "а рассрочка?"}])
+
+
+def test_unreachable_recipient_not_retried(tmp_path):
+    async def go():
+        proc, ig, agent = make(tmp_path)
+
+        async def gone(user_id, text):
+            raise RuntimeError('Instagram API 400: {"error":{"message":"The requested resource does not exist",'
+                               '"type":"OAuthException","code":24,"error_subcode":1545137,"is_transient":false}}')
+        ig.send_text = gone
+        await proc.handle_event(msg("a", "сколько стоит 17 про?"))
+        await settle(proc)
+        from datetime import timedelta
+        from app.db import utcnow
+        later = utcnow() + timedelta(minutes=10)
+        assert proc.store.unprocessed("U1") == []
+        assert proc.store.convs_unanswered(later, timedelta(minutes=3), timedelta(hours=24)) == []
+        assert proc.store.convs_stuck(later, timedelta(hours=24)) == []
+        assert proc.store.get_conv("U1")["followup_sent"] is True
+    asyncio.run(go())
