@@ -549,6 +549,15 @@ def run(state=None):
 
     log_company()
     products = sfon_fetch_old_products()
+    if os.environ.get("PRINT_LIST") == "1":
+        rows = sorted(products, key=lambda p: (title_of(p), gb(p.get("memoryName")), -(p.get("averagePrice") or 0)))
+        out = []
+        for p in rows:
+            bat = p.get("batteryState")
+            out.append(" | ".join([title_of(p), gb(p.get("memoryName")) or "—", p.get("colorName") or "—",
+                                   f"{bat}%" if bat is not None else "—",
+                                   fmt_price(p.get("averagePrice")) if p.get("averagePrice") else "—"]))
+        log.info("СПИСОК Б/У (%d шт.)\n%s", len(out), "\n".join(out))
     current, skipped = {}, {}
     for p in products:
         pid = p.get("productId")
