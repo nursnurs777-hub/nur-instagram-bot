@@ -30,7 +30,7 @@ import urllib.parse
 
 import requests
 
-from tgcommon import EMPTY_KEYBOARD, State, TgError, keyboard, post_link, secret_for, tg_call
+from tgcommon import EMPTY_KEYBOARD, State, TgError, keyboard, post_link, secret_for, sold_keyboard, tg_call
 
 # ---------------------------------------------------------------- настройки
 
@@ -251,7 +251,7 @@ def legacy_fingerprint(p):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def legacy_caption(p):
+def legacy_caption(p, with_wa=True):
     """Подпись старого поста (без кнопок) в прежнем формате — но без подсказки по реакциям."""
     e = lambda s: html.escape(str(s))  # noqa: E731
     title, specs = title_of(p), memory_of(p)
@@ -271,7 +271,7 @@ def legacy_caption(p):
         store.append(f"📍 {e(p['storeAddress'])}")
     if p.get("storeTelephone"):
         store.append(f"☎️ {e(p['storeTelephone'])}")
-    if wa_url(p):
+    if with_wa and wa_url(p):
         store.append(f'💬 <a href="{html.escape(wa_url(p), quote=True)}"><b>Написать в WhatsApp</b></a>')
     head = "\n".join(lines)
     desc = (p.get("description") or "").strip()
@@ -399,7 +399,7 @@ class Sync:
                                    "link_preview_options": json.dumps({"is_disabled": True})})["message_id"]
             new_row = {"product_id": pid, "message_ids": [m for chunk in pend["sent"] for m in chunk],
                        "photo_ids": [i for chunk in plan for i in chunk], "desc_message_id": d,
-                       "text_hash": text_hash(p), "wa_url": wa_url(p), "pending": None}
+                       "text_hash": text_hash(p), "wa_url": wa_url(p), "pending": None, "last_text": desc_text(p)}
             st.save_post(new_row)
             if row.get("message_ids") or row.get("desc_message_id"):
                 st.archive_add(pid, row["message_ids"], row.get("desc_message_id"), post_link(TG_CHANNEL, d))
@@ -448,23 +448,26 @@ class Sync:
                     return False
                 if not ex.not_modified:
                     raise
-            st.save_post({**row, "text_hash": text_hash(p), "wa_url": wa_url(p)})
+            st.save_post({**row, "text_hash": text_hash(p), "wa_url": wa_url(p), "last_text": desc_text(p)})
         return True
 
     def remove_sold(self, pid, row):
+        """Продан: пост остаётся, сверху «❌ ПРОДАНО», описание сохраняется, кнопки WhatsApp нет."""
         pend_ids = [m for chunk in (row.get("pending") or {}).get("sent", []) for m in chunk]
         if DRY_RUN:
-            log.info("[DRY] удаление товара %s", pid)
+            log.info("[DRY] продан товар %s", pid)
             return
-        if not delete_messages(row["message_ids"] + [row.get("desc_message_id")] + pend_ids):
-            if row.get("desc_message_id"):
-                try_tg("editMessageText", {"chat_id": TG_CHANNEL, "message_id": row["desc_message_id"],
-                                           "text": SOLD_TEXT, "parse_mode": "HTML",
-                                           "reply_markup": json.dumps(EMPTY_KEYBOARD)})
-            if row["message_ids"]:
-                try_tg("editMessageCaption", {"chat_id": TG_CHANNEL, "message_id": row["message_ids"][0],
-                                              "caption": SOLD_TEXT, "parse_mode": "HTML"})
-            delete_messages(pend_ids)
+        body = row.get("last_text") or ""
+        text = SOLD_TEXT + ("\n\n" + body if body else "")
+        if row.get("desc_message_id"):
+            try_tg("editMessageText", {"chat_id": TG_CHANNEL, "message_id": row["desc_message_id"],
+                                       "text": text, "parse_mode": "HTML",
+                                       "reply_markup": json.dumps(sold_keyboard(self.state.counts(pid))),
+                                       "link_preview_options": json.dumps({"is_disabled": True})})
+        elif row["message_ids"]:
+            try_tg("editMessageCaption", {"chat_id": TG_CHANNEL, "message_id": row["message_ids"][0],
+                                          "caption": text[:1024], "parse_mode": "HTML"})
+        delete_messages(pend_ids)
         self.state.delete_post(pid)
 
     def process_archive(self):
@@ -587,10 +590,21 @@ def run(state=None):
         try:
             sync.remove_sold(pid, posted[pid])
             stats["sold"] += 1
-            log.info("Удалено объявление товара %s (нет в SFON)", pid)
+            log.info("Товар %s продан (нет в SFON) — помечен «ПРОДАНО»", pid)
         except Exception as ex:  # noqa: BLE001
             stats["errors"] += 1
             log.error("Товар %s: удаление не удалось: %s", pid, ex)
+
+    # Запоминаем текст объявлений — пригодится, когда телефон продадут
+    for pid, p in current.items():
+        r = posted.get(pid)
+        if r and not r.get("pending"):
+            want = desc_text(p) if r.get("desc_message_id") else legacy_caption(p, with_wa=False)
+            if r.get("last_text") != want and not DRY_RUN:
+                r["last_text"] = want
+                state.save_post(r)
+    log.info("Объявлений с кнопками: %d из %d", sum(1 for r in posted.values() if r.get("desc_message_id")),
+             len(posted))
 
     # 2. Правки на месте (в любое время) и очередь публикаций
     queue = []  # (приоритет, вид, pid, p, row)

@@ -81,6 +81,12 @@ def keyboard(product_id, counts, wa_url):
 EMPTY_KEYBOARD = {"inline_keyboard": []}
 
 
+def sold_keyboard(counts):
+    """После продажи: счётчики реакций остаются (без голосования), кнопки WhatsApp нет."""
+    return {"inline_keyboard": [[{"text": f"{emoji} {counts.get(code, 0)}", "callback_data": "s"}
+                                 for code, emoji in REACTIONS]]}
+
+
 def post_link(channel, message_id):
     ch = str(channel)
     if ch.startswith("@"):
@@ -132,6 +138,13 @@ class State:
                " pending TEXT,"                       # незавершённая перепубликация
                " legacy_fingerprint TEXT,"
                " updated_at BIGINT NOT NULL)")
+        try:  # миграция: текст объявления, чтобы после продажи оставить описание
+            if self.pg:
+                self.x(f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS last_text TEXT")
+            elif "last_text" not in [r[1] for r in self.x(f"PRAGMA table_info({t})").fetchall()]:
+                self.x(f"ALTER TABLE {t} ADD COLUMN last_text TEXT")
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Миграция last_text: %s", ex)
         self.x(f"CREATE TABLE IF NOT EXISTS {t}_votes ("
                " product_id BIGINT NOT NULL, user_id BIGINT NOT NULL, reaction TEXT NOT NULL,"
                " updated_at BIGINT NOT NULL, PRIMARY KEY (product_id, user_id))")
@@ -164,14 +177,15 @@ class State:
             self._in_tx = False
 
     # --- объявления
-    _cols = "product_id, message_ids, photo_ids, desc_message_id, text_hash, wa_url, pending, legacy_fingerprint"
+    _cols = ("product_id, message_ids, photo_ids, desc_message_id, text_hash, wa_url, pending, legacy_fingerprint,"
+             " last_text")
 
     def _row(self, r):
         return {
             "product_id": int(r[0]), "message_ids": json.loads(r[1] or "[]"),
             "photo_ids": json.loads(r[2]) if r[2] else None, "desc_message_id": r[3],
             "text_hash": r[4], "wa_url": r[5], "pending": json.loads(r[6]) if r[6] else None,
-            "legacy_fingerprint": r[7],
+            "legacy_fingerprint": r[7], "last_text": r[8],
         }
 
     def all_posts(self):
@@ -186,12 +200,13 @@ class State:
                 json.dumps(row["photo_ids"]) if row.get("photo_ids") is not None else None,
                 row.get("desc_message_id"), row.get("text_hash"), row.get("wa_url"),
                 json.dumps(row["pending"]) if row.get("pending") else None,
-                row.get("legacy_fingerprint"), int(time.time()))
-        self.x(f"INSERT INTO {self.t} ({self._cols}, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                row.get("legacy_fingerprint"), row.get("last_text"), int(time.time()))
+        self.x(f"INSERT INTO {self.t} ({self._cols}, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                "ON CONFLICT (product_id) DO UPDATE SET message_ids = excluded.message_ids, "
                "photo_ids = excluded.photo_ids, desc_message_id = excluded.desc_message_id, "
                "text_hash = excluded.text_hash, wa_url = excluded.wa_url, pending = excluded.pending, "
-               "legacy_fingerprint = excluded.legacy_fingerprint, updated_at = excluded.updated_at", vals)
+               "legacy_fingerprint = excluded.legacy_fingerprint, last_text = excluded.last_text, "
+               "updated_at = excluded.updated_at", vals)
 
     def delete_post(self, product_id):
         self.x(f"DELETE FROM {self.t} WHERE product_id = ?", (product_id,))
@@ -260,6 +275,9 @@ def handle_callback(token, channel, state, cq, schedule_refresh=None):
             tg_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, **({"text": text} if text else {})},
                     wait=False, attempts=1)
 
+    if data == "s":
+        answer("Этот телефон уже продан")
+        return "sold"
     parts = data.split(":")
     if len(parts) != 3 or parts[0] != "v" or parts[2] not in REACTION_EMOJI or not parts[1].isdigit() or not user_id:
         answer()
