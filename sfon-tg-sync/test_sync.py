@@ -251,22 +251,25 @@ c = tg.take()
 assert c.count("sendMediaGroup") == 3 and len(row(1)["message_ids"]) == 25, c
 ok(12, "25 фото: 3 альбома (9+8+8), все фото опубликованы")
 
-# 13. Продан: удаление; если нельзя — «ПРОДАНО» без кнопок
+# 13. Продан: пост остаётся, сверху «ПРОДАНО», описание на месте, WhatsApp убран, счётчики видны
 CATALOG[:] = [item(1, price=350000, photos=range(1, 26)), item(2)]
 run()
 tg.take()
+press(2, 40, "h"); press(2, 41, "f"); tg.take()
 d2 = row(2)
 CATALOG[:] = [item(1, price=350000, photos=range(1, 26))]
-tg.undeletable = True
 run()
-tg.take()
-assert row(2) is None and "ПРОДАНО" in tg.msgs[d2["desc_message_id"]]["text"]
-assert tg.msgs[d2["desc_message_id"]]["kb"] == {"inline_keyboard": []}
-assert press(2, 30, "h", message_id=d2["desc_message_id"]) == "stale"
-tg.undeletable = False
+c = tg.take()
+assert "deleteMessages" not in c, c
+m = tg.msgs[d2["desc_message_id"]]
+assert m["text"].startswith("❌ <b>ПРОДАНО</b>") and "380 000 ₸" in m["text"] and "Аккумулятор: 100%" in m["text"]
+assert len(m["kb"]["inline_keyboard"]) == 1 and [b["text"] for b in m["kb"]["inline_keyboard"][0]] == ["❤️ 1", "🔥 1", "👀 0"]
+assert all(d2_ in tg.msgs for d2_ in d2["message_ids"]) and row(2) is None
+cq = {"id": "sold1", "data": "s", "from": {"id": 50}, "message": {"message_id": d2["desc_message_id"], "chat": {"id": -1}}}
+assert handle_callback("x", "@testchan", state, cq) == "sold"
 CATALOG[:] = []
 tg.take()
-ok(13, "продан: кнопки убраны, голосовать нельзя")
+ok(13, "продан: «ПРОДАНО» сверху, описание и фото остались, WhatsApp убран")
 
 # 14. Старый пост без кнопок: не трогаем, пока товар не изменился; изменился — новый формат с кнопками
 state.delete_post(1)
@@ -283,6 +286,16 @@ CATALOG[:] = [item(5, price=300000)]
 run()
 c = tg.take()
 assert c.count("sendMessage") == 1 and 900 not in tg.msgs and row(5)["desc_message_id"], c
+legacy2 = item(9)
+tg.msgs[902] = {"kind": "photo", "media": "x", "text": "x", "kb": None}
+state.save_post({"product_id": 9, "message_ids": [902], "photo_ids": None, "desc_message_id": None,
+                 "legacy_fingerprint": sync.legacy_fingerprint(legacy2) + ":x"})
+CATALOG[:] = [item(5, price=300000), legacy2]
+run(); tg.take()
+CATALOG[:] = [item(5, price=300000)]
+run(); tg.take()
+t9 = tg.msgs[902]["text"]
+assert t9.startswith("❌ <b>ПРОДАНО</b>") and "Аккумулятор" in t9 and "WhatsApp" not in t9, t9
 ok(14, "старые посты остаются, при изменении товара — перевыкладка с кнопками")
 
 # 15. Тихие часы: перепубликация ждёт утра, правка цены — сразу
