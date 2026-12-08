@@ -16,6 +16,10 @@ services:
         sync: false
       - key: TG_CHANNEL
         value: "@nurelectronics01"
+      - key: CATALOG
+        value: "1"
+      - key: CATALOG_TITLE
+        value: "📱 Nur Electronics Астана | Б/У iPhone"
       - key: WEBHOOK_BASE_URL
         value: https://nur-instagram-bot.onrender.com
       - key: WEBHOOK_KEY

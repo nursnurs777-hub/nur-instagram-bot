@@ -527,13 +527,27 @@ def color_emoji(name):
 
 
 def short_model(p):
-    t = re.sub(r"^iphone\s+", "", title_of(p), flags=re.I)
+    t = re.sub(r"^(apple\s+)?iphone\s+", "", title_of(p), flags=re.I)
+    t = re.sub(r"^apple\s+", "", t, flags=re.I)
     return re.sub(r"\s+Sim\b", "", t).strip()
 
 
 def _gen(p):
     m = re.search(r"\d+", title_of(p))
     return int(m.group()) if m else -1
+
+
+def group_of(p):
+    """Раздел закрепа: «iPhone 16» и т.п. для айфонов, для остального — iPad, MacBook, Apple Watch…"""
+    txt = f"{p.get('familyName') or ''} {title_of(p)} {p.get('productTypeName') or ''}".lower()
+    if "iphone" in txt:
+        g = _gen(p)
+        return (0, -g, f"iPhone {g}" if g > 0 else "iPhone")
+    for key, name in (("ipad", "iPad"), ("macbook", "MacBook"), ("watch", "Apple Watch"), ("airpods", "AirPods")):
+        if key in txt:
+            return (1, 0, name)
+    name = (p.get("familyName") or p.get("productTypeName") or "Другое").strip()
+    return (2, 0, name)
 
 
 def _tier(p):
@@ -550,17 +564,20 @@ def _mem(p):
 def catalog_body(items):
     """items: [(товар, ссылка на пост)] → текст закрепа (HTML) без строки «обновлено»."""
     e = html.escape
-    head = f"<b>{e(CATALOG_TITLE)}</b>\nНажмите на устройство, чтобы открыть фото, описание и WhatsApp."
+    title = CATALOG_TITLE
+    if any(group_of(p)[0] > 0 for p, _ in items):  # есть не только айфоны
+        title = title.replace("Б/У iPhone", "Б/У техника")
+    head = f"<b>{e(title)}</b>\nНажмите на устройство, чтобы открыть фото, описание и WhatsApp."
     if not items:
         return head + "\n\nСейчас б/у телефонов в наличии нет."
-    items = sorted(items, key=lambda x: (-_gen(x[0]), _tier(x[0]), _mem(x[0]), x[0].get("colorName") or "",
+    items = sorted(items, key=lambda x: (group_of(x[0]), _tier(x[0]), _mem(x[0]), x[0].get("colorName") or "",
                                          -(x[0].get("averagePrice") or 0)))
-    parts, cur_gen = [head], None
+    parts, cur = [head], None
     for p, link in items:
-        g = _gen(p)
-        if g != cur_gen:
-            parts.append(f"\n<b>iPhone {g}</b>" if g > 0 else "\n<b>Другие</b>")
-            cur_gen = g
+        g = group_of(p)[2]
+        if g != cur:
+            parts.append(f"\n<b>{e(g)}</b>")
+            cur = g
         name = f"{short_model(p)} · {gb(p.get('memoryName'))}"
         parts.append(f'• <a href="{e(link, quote=True)}">{e(name)}</a> · {color_emoji(p.get("colorName"))} · '
                      f"🔋 {p.get('batteryState')}% · {e(fmt_price(p.get('averagePrice')))}")
