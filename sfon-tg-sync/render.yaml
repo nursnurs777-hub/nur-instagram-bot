@@ -6,7 +6,7 @@ services:
     region: frankfurt
     repo: https://github.com/nursnurs777-hub/nur-instagram-bot
     branch: sfon-tg-sync
-    schedule: "*/10 * * * *"
+    schedule: "*/5 3-17 * * *"   # каждые 5 минут с 08:00 до 22:55 по Астане, ночью не работает
     buildCommand: pip install -r sfon-tg-sync/requirements.txt
     startCommand: python sfon-tg-sync/sync.py
     envVars:
@@ -36,7 +36,7 @@ services:
     region: frankfurt
     repo: https://github.com/nursnurs777-hub/nur-instagram-bot
     branch: sfon-tg-sync
-    schedule: "*/10 * * * *"
+    schedule: "*/5 3-17 * * *"   # каждые 5 минут с 08:00 до 22:55 по Астане, ночью не работает
     buildCommand: pip install -r sfon-tg-sync/requirements.txt
     startCommand: python sfon-tg-sync/sync.py
     envVars:
@@ -52,6 +52,10 @@ services:
         value: "0"
       - key: TABLE_NAME
         value: posts_shymkent
+      - key: CATALOG
+        value: "1"
+      - key: CATALOG_TITLE
+        value: "📱 Nur Electronics Шымкент | Б/У iPhone"
       - key: WEBHOOK_BASE_URL
         value: https://nur-instagram-bot.onrender.com
       - key: WEBHOOK_KEY

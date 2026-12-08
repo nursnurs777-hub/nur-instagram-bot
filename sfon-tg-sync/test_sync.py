@@ -346,3 +346,23 @@ assert "Написать в WhatsApp" in tg.msgs[901]["text"] and "Аккуму�
 run()
 assert tg.take() == []
 ok(18, "старые подписи: подсказка по реакциям убрана, один раз")
+
+# 19. Закреп со списком: создаётся и закрепляется, меняется только при изменениях, проданное исчезает
+sync.CATALOG = True
+CATALOG[:] = [item(5, price=290000, photos=(1, 2, 3, 4)), item(30, modelName="16 Pro Max Sim", colorName="Desert Titanium"),
+              item(31, modelName="13", colorName="Blue", memoryName="128")]
+run()
+c = tg.take()
+assert "pinChatMessage" in c, c
+cid = int(state.meta_get("catalog_id"))
+t = tg.msgs[cid]["text"]
+assert t.index("iPhone 17") < t.index("iPhone 16") < t.index("iPhone 13"), t
+assert "16 Pro Max · 256 ГБ</a> · 🟤 · 🔋 100% · 380 000 ₸" in t and f"t.me/testchan/{row(30)['desc_message_id']}" in t
+run()
+assert tg.take() == []
+CATALOG[:] = [item(5, price=290000, photos=(1, 2, 3, 4)), item(31, modelName="13", colorName="Blue", memoryName="128")]
+run()
+c = tg.take()
+assert "editMessageText" in c and "pinChatMessage" not in c and "16 Pro Max" not in tg.msgs[cid]["text"], c
+ok(19, "закреп: создан, обновляется только при изменениях, проданное убрано")
+print(tg.msgs[cid]["text"])

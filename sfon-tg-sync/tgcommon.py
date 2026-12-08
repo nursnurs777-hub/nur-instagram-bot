@@ -148,6 +148,7 @@ class State:
         self.x(f"CREATE TABLE IF NOT EXISTS {t}_votes ("
                " product_id BIGINT NOT NULL, user_id BIGINT NOT NULL, reaction TEXT NOT NULL,"
                " updated_at BIGINT NOT NULL, PRIMARY KEY (product_id, user_id))")
+        self.x(f"CREATE TABLE IF NOT EXISTS {t}_meta (k TEXT PRIMARY KEY, v TEXT)")
         self.x(f"CREATE TABLE IF NOT EXISTS {t}_cb (callback_id TEXT PRIMARY KEY, created_at BIGINT NOT NULL)")
         self.x(f"CREATE TABLE IF NOT EXISTS {t}_archive ("
                " id TEXT PRIMARY KEY, product_id BIGINT NOT NULL, message_ids TEXT NOT NULL,"
@@ -210,6 +211,15 @@ class State:
 
     def delete_post(self, product_id):
         self.x(f"DELETE FROM {self.t} WHERE product_id = ?", (product_id,))
+
+    # --- служебные значения (закреп со списком)
+    def meta_get(self, k):
+        r = self.x(f"SELECT v FROM {self.t}_meta WHERE k = ?", (k,)).fetchone()
+        return r[0] if r else None
+
+    def meta_set(self, k, v):
+        self.x(f"INSERT INTO {self.t}_meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+               (k, None if v is None else str(v)))
 
     # --- голоса
     def counts(self, product_id):
