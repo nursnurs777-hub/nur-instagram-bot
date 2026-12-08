@@ -18,7 +18,9 @@
 Настройки — через переменные окружения (см. README.md).
 """
 
+import datetime
 import hashlib
+import re
 import html
 import json
 import logging
@@ -65,6 +67,9 @@ QUIET_HOURS = os.environ.get("QUIET_HOURS", "23-8")               # ночью �
 POST_DELAY_SEC = float(os.environ.get("POST_DELAY_SEC", "4"))
 SAFETY_MIN_RATIO = float(os.environ.get("SAFETY_MIN_RATIO", "0.3"))
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
+# Закреп со списком всех телефонов в канале (ссылки на посты), обновляется сам
+CATALOG = os.environ.get("CATALOG", "0") == "1"
+CATALOG_TITLE = os.environ.get("CATALOG_TITLE", "📱 Nur Electronics | Б/У iPhone")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("sync")
@@ -497,6 +502,120 @@ class Sync:
                 self.state.archive_retry(a["id"])
 
 
+# ---------------------------------------------------------------- закреп со списком
+
+COLOR_EMOJI = [  # (ключевые слова в названии цвета, значок)
+    (("black", "graphite", "space", "midnight", "черн"), "⚫"),
+    (("white", "silver", "starlight", "natural", "бел", "серебр"), "⚪"),
+    (("desert", "brown", "коричн"), "🟤"),
+    (("gold", "yellow", "золот", "желт"), "🟡"),
+    (("orange", "оранж"), "🟠"),
+    (("blue", "sierra", "pacific", "mist", "teal", "ultramarine", "син", "голуб"), "🔵"),
+    (("purple", "lavender", "фиолет"), "🟣"),
+    (("red", "красн"), "🔴"),
+    (("green", "alpine", "sage", "зел"), "🟢"),
+    (("pink", "rose", "розов"), "🩷"),
+]
+
+
+def color_emoji(name):
+    n = (name or "").lower()
+    for words, em in COLOR_EMOJI:
+        if any(w in n for w in words):
+            return em
+    return html.escape(name or "")
+
+
+def short_model(p):
+    t = re.sub(r"^iphone\s+", "", title_of(p), flags=re.I)
+    return re.sub(r"\s+Sim\b", "", t).strip()
+
+
+def _gen(p):
+    m = re.search(r"\d+", title_of(p))
+    return int(m.group()) if m else -1
+
+
+def _tier(p):
+    t = title_of(p).lower()
+    return 0 if "pro max" in t else 1 if " pro" in t else 2 if "plus" in t else 3
+
+
+def _mem(p):
+    m = re.search(r"\d+", p.get("memoryName") or "")
+    v = int(m.group()) if m else 0
+    return v * 1024 if "t" in (p.get("memoryName") or "").lower() and v < 64 else v
+
+
+def catalog_body(items):
+    """items: [(товар, ссылка на пост)] → текст закрепа (HTML) без строки «обновлено»."""
+    e = html.escape
+    head = f"<b>{e(CATALOG_TITLE)}</b>\nНажмите на устройство, чтобы открыть фото, описание и WhatsApp."
+    if not items:
+        return head + "\n\nСейчас б/у телефонов в наличии нет."
+    items = sorted(items, key=lambda x: (-_gen(x[0]), _tier(x[0]), _mem(x[0]), x[0].get("colorName") or "",
+                                         -(x[0].get("averagePrice") or 0)))
+    parts, cur_gen = [head], None
+    for p, link in items:
+        g = _gen(p)
+        if g != cur_gen:
+            parts.append(f"\n<b>iPhone {g}</b>" if g > 0 else "\n<b>Другие</b>")
+            cur_gen = g
+        name = f"{short_model(p)} · {gb(p.get('memoryName'))}"
+        parts.append(f'• <a href="{e(link, quote=True)}">{e(name)}</a> · {color_emoji(p.get("colorName"))} · '
+                     f"🔋 {p.get('batteryState')}% · {e(fmt_price(p.get('averagePrice')))}")
+    text = "\n".join(parts)
+    visible = lambda t: len(html.unescape(re.sub(r"<[^>]+>", "", t)))  # noqa: E731
+    while visible(text) > 3900:  # предел сообщения Telegram — 4096 символов
+        parts.pop()
+        text = "\n".join(parts) + f"\n… и ещё телефоны — листайте канал"
+    return text
+
+
+def update_catalog(state, current):
+    posts = state.all_posts()
+    items = []
+    for pid, row in posts.items():
+        if pid not in current or row.get("pending"):
+            continue
+        mid = row.get("desc_message_id") or (row["message_ids"][0] if row["message_ids"] else None)
+        link = post_link(TG_CHANNEL, mid) if mid else ""
+        if link:
+            items.append((current[pid], link))
+    body = catalog_body(items)
+    h = hashlib.sha256(body.encode()).hexdigest()[:20]
+    mid = state.meta_get("catalog_id")
+    if mid and state.meta_get("catalog_hash") == h:
+        return False
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5))).strftime("%d.%m %H:%M")
+    text = body + f"\n\n🔄 Обновлено {now}"
+    if DRY_RUN:
+        log.info("[DRY] закреп:\n%s", text)
+        return True
+    if mid:
+        try:
+            tg("editMessageText", {"chat_id": TG_CHANNEL, "message_id": int(mid), "text": text, "parse_mode": "HTML",
+                                   "link_preview_options": json.dumps({"is_disabled": True})})
+        except TgError as ex:
+            if ex.gone:
+                mid = None
+            elif not ex.not_modified:
+                raise
+    if not mid:
+        mid = tg("sendMessage", {"chat_id": TG_CHANNEL, "text": text, "parse_mode": "HTML",
+                                 "disable_notification": "true",
+                                 "link_preview_options": json.dumps({"is_disabled": True})})["message_id"]
+        state.meta_set("catalog_id", mid)
+        try:
+            tg("pinChatMessage", {"chat_id": TG_CHANNEL, "message_id": mid, "disable_notification": "true"})
+        except TgError as ex:
+            log.warning("Закрепить список не удалось (нужно право бота «Закреплять сообщения»): %s", ex)
+        log.info("Список телефонов опубликован и закреплён: сообщение %s", mid)
+    state.meta_set("catalog_hash", h)
+    log.info("Закреп со списком обновлён: %d телефонов", len(items))
+    return True
+
+
 # ---------------------------------------------------------------- подготовка
 
 def migrate_old_db(state):
@@ -681,6 +800,12 @@ def run(state=None):
         state.cleanup_callbacks()
     except Exception as ex:  # noqa: BLE001
         log.error("Архивация: %s", ex)
+
+    if CATALOG:
+        try:
+            update_catalog(state, current)
+        except Exception as ex:  # noqa: BLE001
+            log.error("Закреп со списком: %s", ex)
 
     log.info("Готово: новых %(new)d, перепубликовано %(republished)d, переведено в новый формат %(migrated)d, "
              "текст исправлен %(edited)d, фото заменено %(photos_replaced)d, удалено %(sold)d, "
