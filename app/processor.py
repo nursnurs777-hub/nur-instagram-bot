@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -23,6 +25,22 @@ log = logging.getLogger(__name__)
 # Instagram: получателя нет или он недоступен — повтор не поможет
 _GONE_MARKERS = ('"error_subcode":1545137', '"error_subcode":1545041', '"error_subcode":2534014',
                  "requested resource does not exist", "isn't available", "is not available")
+
+
+def _is_auth_error(e: Exception) -> bool:
+    """Токен отклонён: Instagram 401 / OAuth code 190, или ключ ИИ недействителен (401)."""
+    t = str(e).replace(" ", "")
+    if "InstagramAPI401" in t or '"code":190' in t:
+        return True
+    return type(e).__name__ == "AuthenticationError" or getattr(e, "status_code", None) == 401
+
+
+def _fp(token: str) -> str:
+    return hashlib.sha256((token or "").encode()).hexdigest()[:16]
+
+
+# После замены токена сообщения старше этого не отправляем автоматически — на них отвечает менеджер
+AUTH_RESUME_MAX_AGE = timedelta(hours=float(os.environ.get("AUTH_RESUME_MAX_AGE_HOURS", "3")))
 
 
 GONE_NOTE = "[служебно: Instagram не доставил ответ — клиент недоступен (удалил аккаунт, заблокировал или удалил чат)]"
@@ -153,6 +171,84 @@ class Processor:
         self._pending_images: dict[str, list[tuple[int, str]]] = {}
         self._img_sem = asyncio.Semaphore(max(1, settings.image_concurrency))
         self._bg: set[asyncio.Task] = set()
+        self._auth: dict[str, dict] = {}   # действующие блокировки после 401: scope -> запись
+        self._auth_resumed: list[str] = []  # что разблокировано при старте (для уведомления)
+        self._load_auth_blocks()
+
+    # ------------------------------------------------------------------ защита от 401
+    def _token_for(self, scope: str) -> str:
+        if scope == "ai":
+            return getattr(self.s, "anthropic_api_key", "") or ""
+        rt = self.runtimes.get(scope.split(":", 1)[1])
+        return rt.branch.access_token if rt else ""
+
+    def _load_auth_blocks(self) -> None:
+        """Блокировки из базы. Если токен с тех пор заменили — снимаем, старые сообщения не отправляем."""
+        try:
+            blocks = self.store.auth_blocks()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Не удалось прочитать блокировки 401: %s", e)
+            return
+        for scope, b in blocks.items():
+            if b["token_fp"] != _fp(self._token_for(scope)):
+                skipped = self._skip_stale(scope)
+                self.store.clear_auth_block(scope)
+                self._auth_resumed.append(f"{self._scope_title(scope)}: токен заменён, автоответы возобновлены; "
+                                          f"старых сообщений без ответа — {skipped} (ответьте вручную)")
+                log.warning("Блокировка %s снята: токен заменён; пропущено старых сообщений: %d", scope, skipped)
+            else:
+                self._auth[scope] = b
+                log.warning("Автоответы остановлены (%s) с %s: %s", scope, b["since"], b["reason"][:200])
+
+    def _skip_stale(self, scope: str) -> int:
+        """Сообщения, пришедшие во время блокировки и уже устаревшие, помечаем обработанными без ответа."""
+        before = utcnow() - AUTH_RESUME_MAX_AGE
+        ids = []
+        for mid, key in self.store.unprocessed_before(before):
+            if scope == "ai" or self.split_key(key)[0].branch.key == scope.split(":", 1)[1]:
+                ids.append(mid)
+        if ids:
+            self.store.mark_processed(ids)
+        return len(ids)
+
+    def _scope_title(self, scope: str) -> str:
+        if scope == "ai":
+            return "ИИ (ключ Anthropic)"
+        rt = self.runtimes.get(scope.split(":", 1)[1])
+        return f"Instagram {rt.branch.city if rt else scope}"
+
+    def auth_blocked(self, rt: "BranchRuntime") -> str | None:
+        for scope in ("ai", f"ig:{rt.branch.key}"):
+            if scope in self._auth:
+                return scope
+        return None
+
+    async def _auth_fail(self, scope: str, e: Exception) -> None:
+        """Первая ошибка 401: останавливаем автоотправку и обращения к ИИ, блокировку сохраняем в базе."""
+        if scope in self._auth:
+            return
+        reason = str(e)[:500]
+        rec = {"scope": scope, "reason": reason, "token_fp": _fp(self._token_for(scope)), "since": utcnow()}
+        self._auth[scope] = rec
+        try:
+            await self._db(self.store.set_auth_block, scope, reason, rec["token_fp"])
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Блокировку %s не удалось сохранить: %s", scope, ex)
+        what = ("ключ ИИ (ANTHROPIC_API_KEY)" if scope == "ai" else
+                f"токен Instagram ({'IG_ACCESS_TOKEN' if self.runtimes[scope[3:]].branch.primary else 'IG_ACCESS_TOKEN_' + scope[3:].upper()})")
+        log.error("Ошибка 401 (%s): автоответы остановлены до замены токена. %s", scope, reason[:200])
+        if self.notifier:
+            self.notifier.notify(f"⛔ {self._scope_title(scope)}: ошибка 401 — {what} отклонён.\n"
+                                 "Автоответы, фото, комментарии и повторные касания остановлены, баланс ИИ не "
+                                 "тратится. Сообщения клиентов сохраняются.\nЗамените токен в настройках Render — "
+                                 "после перезапуска бот продолжит, старые сообщения автоматически не отправит.",
+                                 dedupe=False)
+
+    async def _check_auth(self, rt: "BranchRuntime", e: Exception, ai: bool = False) -> bool:
+        if _is_auth_error(e):
+            await self._auth_fail("ai" if ai else f"ig:{rt.branch.key}", e)
+            return True
+        return False
 
     # основной филиал — для совместимости со старым кодом и тестами
     @property
@@ -338,6 +434,9 @@ class Processor:
             note += f"\n[подпись к этой публикации: «{caption[:400]}»]"
         if not await self._db(self.store.add_message, key, "user", note, mid, True):
             return
+        if self.auth_blocked(rt):
+            log.info("[%s] комментарий не обрабатываем: остановлено после ошибки 401", rt.branch.key)
+            return
         if kind == "negative":
             log.warning("Негативный комментарий @%s (%s): %s", ev.username, rt.branch.city, ev.text[:200])
             return
@@ -348,7 +447,9 @@ class Processor:
                 catalog = await rt.catalogs.get()
                 result = await rt.agent.reply(history, conv["state"], catalog, None, extra_system=COMMENT_SYSTEM)
                 text = (result.text or "").strip()
-            except Exception:
+            except Exception as e:
+                if await self._check_auth(rt, e, ai=True):
+                    return
                 log.exception("Ошибка генерации ответа на комментарий %s", ev.comment_id)
                 return
             if not text:
@@ -356,6 +457,8 @@ class Processor:
             try:
                 dm_mid = await rt.ig.private_reply(ev.comment_id, text)
             except Exception as e:
+                if await self._check_auth(rt, e):
+                    return
                 log.warning("Не удалось ответить в директ на комментарий @%s: %s", ev.username, e)
                 return
             await self._db(self.store.add_message, key, "assistant", text, dm_mid, True)
@@ -363,6 +466,7 @@ class Processor:
             try:
                 await rt.ig.reply_to_comment(ev.comment_id, public_reply(ev.text))
             except Exception as e:
+                await self._check_auth(rt, e)
                 log.warning("Не удалось ответить под комментарием @%s: %s", ev.username, e)
             log.info("[%s] ответили на комментарий @%s", rt.branch.key, ev.username)
 
@@ -444,6 +548,7 @@ class Processor:
         try:
             msgs = await asyncio.wait_for(fn(uid, 10), 8)
         except Exception as e:
+            await self._check_auth(rt, e)
             log.info("Не удалось сверить переписку %s с Instagram перед ответом: %s", key, e)
             return 0
         tail = []
@@ -474,8 +579,12 @@ class Processor:
             if reason:
                 log.info("Не отвечаем %s: %s", user_id, reason)
                 return
+            if self.auth_blocked(rt):
+                return  # ошибка 401: ждём замены токена, сообщения остаются в очереди
             if not followup:
                 await self._pull_missed(rt, user_id, igsid)
+                if self.auth_blocked(rt):
+                    return
             pending = await self._db(self.store.unprocessed, user_id)
             if not pending and not followup:
                 return
@@ -511,7 +620,9 @@ class Processor:
                 text = result.text
                 new_state = result.state
                 media = getattr(result, "media", None) or []
-            except Exception:
+            except Exception as e:
+                if await self._check_auth(rt, e, ai=True):
+                    return  # ключ ИИ отклонён — дальше не пытаемся, сообщения остаются в очереди
                 log.exception("Ошибка генерации ответа для %s", user_id)
                 text, new_state = ("" if followup else fallback_text(rt.branch)), conv["state"]
                 media = []
@@ -551,6 +662,8 @@ class Processor:
                     await self._db(self.store.add_message, user_id, "manager", GONE_NOTE, None, True, now)
                     await self._db(self.store.update_conv, user_id, last_bot_at=now, followup_sent=True)
                     return
+                if await self._check_auth(rt, e):
+                    return  # токен Instagram отклонён — сообщения остаются необработанными
                 log.exception("Не удалось отправить сообщение %s", user_id)
                 return
             now = utcnow()
@@ -572,6 +685,8 @@ class Processor:
                 try:
                     mid = await rt.ig.send_image(igsid, url)
                 except Exception as e:
+                    if await self._check_auth(rt, e):
+                        return
                     log.warning("[%s] Не удалось отправить фото %s: %s", rt.branch.key, url, e)
                     continue
                 note = f"[бот отправил клиенту фото: {m.get('label', '')}]" if sent == 0 else ""
@@ -630,7 +745,9 @@ class Processor:
         n = 0
         for key in keys:
             t = self._debounce.get(key)
-            if (t and not t.done()) or self._lock(key).locked() or not self._may_recover(key, now):
+            if (t and not t.done()) or self._lock(key).locked() or self.auth_blocked(self.split_key(key)[0]):
+                continue
+            if not self._may_recover(key, now):
                 continue
             log.warning("Неотвеченное сообщение в диалоге %s (висело без ответа) — отвечаем", key)
             self._spawn(self.process_user(key))
@@ -671,11 +788,13 @@ class Processor:
         for key in keys[:40]:
             rt, uid = self.split_key(key)
             fn = getattr(rt.ig, "recent_messages", None)
-            if fn is None:
+            if fn is None or self.auth_blocked(rt):
                 continue
             try:
                 msgs = await fn(uid)
             except Exception as e:
+                if await self._check_auth(rt, e):
+                    continue
                 log.warning("Не удалось проверить пропущенные сообщения %s: %s", key, e)
                 continue
             last = await self._db(self.store.last_message, key)
@@ -703,11 +822,13 @@ class Processor:
         found = 0
         for rt in self.runtimes.values():
             fn = getattr(rt.ig, "recent_conversations", None)
-            if fn is None:  # без маркера Instagram список просто пустой
+            if fn is None or self.auth_blocked(rt):  # без маркера Instagram список просто пустой
                 continue
             try:
                 convs = await fn(50)
             except Exception as e:
+                if await self._check_auth(rt, e):
+                    continue
                 log.warning("[%s] Не удалось получить список переписок: %s", rt.branch.key, e)
                 continue
             waiting = sum(1 for c in convs if c["messages"] and c["messages"][0]["from_id"] not in rt.account_ids)
@@ -743,13 +864,21 @@ class Processor:
 
     # ------------------------------------------------------------------ планировщик
     async def scheduler(self) -> None:
+        fails = 0
         while True:
             try:
                 await self.tick()
+                fails = 0
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                log.exception("Ошибка планировщика")
+            except Exception as e:
+                fails += 1
+                # единичный сбой (например, база перезапускается на обслуживании) — тихо повторяем через минуту;
+                # тревога в Телеграм — если не проходит 3 раза подряд
+                if fails >= 3:
+                    log.exception("Ошибка планировщика (%d раз подряд)", fails)
+                else:
+                    log.warning("Сбой фоновой проверки, повтор через минуту: %s", str(e)[:300])
             await asyncio.sleep(60)
 
     async def tick(self) -> None:
@@ -782,6 +911,8 @@ class Processor:
                                       timedelta(minutes=self.s.followup_after_minutes),
                                       timedelta(hours=self.s.window_hours), self.s.automation_texts)
                 for uid in uids:
+                    if self.auth_blocked(self.split_key(uid)[0]):
+                        continue
                     tried = self._followup_tried.get(uid)
                     if tried and (now - tried).total_seconds() < 6 * 3600:
                         continue

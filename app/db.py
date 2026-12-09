@@ -38,6 +38,16 @@ messages = Table(
 )
 
 
+# Блокировка отправки после ошибки 401 (токен отклонён). Переживает перезапуск сервера.
+auth_blocks = Table(
+    "auth_blocks", metadata,
+    Column("scope", String(64), primary_key=True),   # ig:<филиал> | ai
+    Column("reason", Text, nullable=False, default=""),
+    Column("token_fp", String(64), nullable=False, default=""),
+    Column("since", DateTime, nullable=False, default=lambda: utcnow()),
+)
+
+
 FALLBACK_PREFIX = "Извините, сейчас не получается ответить автоматически"
 
 
@@ -59,6 +69,29 @@ class Store:
             kwargs["connect_args"] = {"check_same_thread": False}
         self.engine = create_engine(url, **kwargs)
         metadata.create_all(self.engine)
+
+    # ------------------------------------------------------------- блокировка после 401
+    def auth_blocks(self) -> dict[str, dict]:
+        with self.engine.connect() as c:
+            return {r.scope: dict(r._mapping) for r in c.execute(select(auth_blocks))}
+
+    def set_auth_block(self, scope: str, reason: str, token_fp: str) -> bool:
+        """True — блокировка поставлена сейчас (не стояла раньше)."""
+        with self.engine.begin() as c:
+            if c.execute(select(auth_blocks.c.scope).where(auth_blocks.c.scope == scope)).first():
+                return False
+            c.execute(insert(auth_blocks).values(scope=scope, reason=reason[:500], token_fp=token_fp, since=utcnow()))
+            return True
+
+    def clear_auth_block(self, scope: str) -> None:
+        with self.engine.begin() as c:
+            c.execute(auth_blocks.delete().where(auth_blocks.c.scope == scope))
+
+    def unprocessed_before(self, before: datetime) -> list[tuple[int, str]]:
+        with self.engine.connect() as c:
+            rows = c.execute(select(messages.c.id, messages.c.user_id).where(
+                messages.c.processed.is_(False), messages.c.role == "user", messages.c.created_at < before))
+            return [(r.id, r.user_id) for r in rows]
 
     # ------------------------------------------------------------- диалоги
     def get_conv(self, user_id: str) -> dict:

@@ -90,6 +90,11 @@ async def lifespan(app: FastAPI):
         logging.getLogger("httpx").addFilter(HideTelegramRequests())
         logging.getLogger().addHandler(TelegramLogHandler(notifier))
         proc.notifier = notifier
+        for note in proc._auth_resumed:
+            notifier.notify("✅ " + note, dedupe=False)
+        for scope in proc._auth:
+            notifier.notify(f"⛔ {proc._scope_title(scope)}: автоответы по-прежнему остановлены после ошибки 401 — "
+                            "замените токен в настройках Render.", dedupe=False)
         tg_task = asyncio.create_task(notifier.run())
         log.info("Телеграм-уведомления: %s", "чат задан" if notifier.chat_ids else "ждём, куда добавят бота")
         if notifier.chat_ids:
